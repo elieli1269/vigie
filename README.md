@@ -22,6 +22,13 @@ l'agent vivant et l'objectif, la boucle reprend au retour.
 ## Ce que c'est
 - **APK Android** (pas une version web), buildé par **GitHub Actions** :
   onglet Actions → artefact `vigie-apk` → `vigie-debug.apk` installable.
+- **VIGIE.exe Windows** (`windows/vigie_windows.py`, PySide6/Chromium),
+  buildé par **GitHub Actions** sur `windows-latest` : onglet Actions →
+  artefact `vigie-exe` → `VIGIE.exe`, un seul fichier, zéro configuration.
+  Même agent : vue numérotée, voix FR Windows native, agent permanent en
+  zone de notification (fermer la fenêtre ne le tue pas, Quitter dans le
+  menu de l'icône), clés côté serveur MoodSync seulement, jamais dans
+  l'exe. Exe non signé : Windows SmartScreen peut avertir au 1er lancement.
 - Page WebView transformée en **vue texte numérotée** `[1] lien « … »`,
   `[2] bouton « … »` : toucher un numéro, ou dire « clique sur 3 »,
   « ouvre wikipedia.org », « tape compression dans 2 », « descends »,
