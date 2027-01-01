@@ -6,11 +6,15 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -26,11 +30,13 @@ import java.util.Locale
 import kotlin.concurrent.thread
 
 /**
- * VIGIE — navigateur sémantique mobile d'Eri.
- * Page WebView -> vue texte numérotée [1] [2] -> clic/frappe par numéro,
- * commandes voix/texte FR, routage 3 routes (calcul / réponse / web).
- * AUCUNE clé API dans l'APK : les appels IA passent par le serveur MoodSync
- * authentifié (cookie de session MoodSync), clés côté serveur seulement.
+ * VIGIE — navigateur agent mobile d'Eri. ZÉRO configuration : adresse
+ * MoodSync par défaut intégrée, agent démarré tout seul, rien à régler.
+ * AUCUNE clé API dans l'APK : clés côté serveur MoodSync (~/private/.env),
+ * l'app n'envoie que le cookie de session MoodSync d'Eri.
+ * Agent : service permanent + boucle autonome (objectif -> vue numérotée ->
+ * décision -> action -> nouvelle vue), confirmation avant irréversible,
+ * « arrête » stoppe tout de suite.
  */
 class MainActivity : Activity(), TextToSpeech.OnInitListener {
 
@@ -39,44 +45,68 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     private lateinit var commande: EditText
     private lateinit var statut: TextView
     private lateinit var liste: ListView
+    private lateinit var boutonAgent: TextView
     private var elements: JSONArray = JSONArray()
     private var tts: TextToSpeech? = null
-    private val prefs by lazy { getSharedPreferences("vigie", MODE_PRIVATE) }
+    private val historique = mutableListOf<String>()
 
     private val motsIrreversibles = listOf(
         "payer", "acheter", "commander", "supprimer", "publier", "envoyer",
         "delete", "pay now", "buy now", "place order", "publish")
 
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun fond(couleur: Int, rayon: Int = 22) = GradientDrawable().apply {
+        setColor(couleur); cornerRadius = dp(rayon).toFloat()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         tts = TextToSpeech(this, this)
+        // Agent qui tourne tout le temps, sans rien demander à Eri.
+        try { startForegroundService(Intent(this, AgentService::class.java)) }
+        catch (e: Exception) { try { startService(Intent(this, AgentService::class.java)) } catch (_: Exception) {} }
 
-        val racine = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val bleu = Color.rgb(0, 122, 255)
+        val grisFond = Color.rgb(242, 242, 247)
+        val racine = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.WHITE)
+        }
 
-        val haut = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        // ---- barre du haut responsive : retour rond, URL pilule flexible, vue ronde
+        val haut = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(10), dp(10), dp(6))
+        }
+        haut.addView(rond("‹", grisFond, Color.BLACK) {
+            if (web.canGoBack()) web.goBack() })
         barreUrl = EditText(this).apply {
             hint = "Adresse ou recherche"; setSingleLine(true)
-            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            textSize = 15f; setTextColor(Color.BLACK)
+            background = fond(grisFond); setPadding(dp(16), dp(10), dp(16), dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
+                setMargins(dp(8), 0, dp(8), 0) }
+            imeOptions = EditorInfo.IME_ACTION_GO
+            setOnEditorActionListener { _, _, _ -> naviguer(text.toString()); true }
         }
         haut.addView(barreUrl)
-        haut.addView(bouton("Aller") { naviguer(barreUrl.text.toString()) })
-        haut.addView(bouton("Vue") { basculerVue() })
-        haut.addView(bouton("⚙") { reglages() })
+        haut.addView(rond("☰", grisFond, Color.BLACK) { basculerVue() })
         racine.addView(haut)
 
         web = WebView(this).apply {
             layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            settings.useWideViewPort = true
+            settings.loadWithOverviewMode = true
             webChromeClient = WebChromeClient()
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean {
                     val s = r.url.scheme?.lowercase()
-                    return s !in listOf("http", "https") // bloque file:, intent:, javascript:
+                    return s !in listOf("http", "https")
                 }
                 override fun onPageFinished(v: WebView, url: String) {
-                    barreUrl.setText(url)
-                    extraire()
+                    barreUrl.setText(url); extraire()
                 }
             }
         }
@@ -85,32 +115,65 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         liste = ListView(this).apply {
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+            divider = null; setPadding(dp(10), dp(6), dp(10), dp(6))
             setOnItemClickListener { _, _, pos, _ -> cliquer(pos + 1) }
         }
         racine.addView(liste)
 
-        statut = TextView(this).apply {
-            text = "VIGIE prête. Dis ou écris : « ouvre wikipedia.org », « clique sur 3 »…"
-            setPadding(16, 8, 16, 8); setBackgroundColor(Color.rgb(240, 244, 248))
+        // ---- statut + pastille agent
+        val ligneStatut = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(6), dp(14), dp(2))
         }
-        racine.addView(statut)
-
-        val bas = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        commande = EditText(this).apply {
-            hint = "Commande (voix ou texte)"; setSingleLine(true)
+        statut = TextView(this).apply {
+            text = "Agent actif. Dis « termine mon travail » ou « ouvre wikipedia.org »."
+            textSize = 13f; setTextColor(Color.rgb(60, 60, 67))
+            maxLines = 2; ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
+        ligneStatut.addView(statut)
+        boutonAgent = TextView(this).apply {
+            text = "● Agent"; textSize = 13f; setTextColor(Color.WHITE)
+            background = fond(bleu, 16); setPadding(dp(12), dp(6), dp(12), dp(6))
+            setOnClickListener { if (AgentEtat.boucleActive) arreterBoucle("Arrêté.") else
+                dire("Agent actif. Donne-moi un objectif, je m'en occupe.") }
+        }
+        ligneStatut.addView(boutonAgent)
+        racine.addView(ligneStatut)
+
+        // ---- commande pilule + micro rond + envoi rond bleu
+        val bas = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(6), dp(10), dp(12))
+        }
+        commande = EditText(this).apply {
+            hint = "Dis ou écris ta commande"; setSingleLine(true)
+            textSize = 16f; setTextColor(Color.BLACK)
+            background = fond(grisFond); setPadding(dp(16), dp(12), dp(16), dp(12))
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            imeOptions = EditorInfo.IME_ACTION_SEND
+            setOnEditorActionListener { _, _, _ -> envoyer(); true }
+        }
         bas.addView(commande)
-        bas.addView(bouton("🎤") { ecouter() })
-        bas.addView(bouton("OK") { executer(commande.text.toString()) })
+        bas.addView(rond("🎤", grisFond, Color.BLACK) { ecouter() }.apply {
+            (layoutParams as LinearLayout.LayoutParams).setMargins(dp(8), 0, dp(8), 0) })
+        bas.addView(rond("↑", bleu, Color.WHITE) { envoyer() })
         racine.addView(bas)
 
         setContentView(racine)
-        web.loadUrl(prefs.getString("accueil", "https://fr.wikipedia.org")!!)
+        web.loadUrl("https://fr.wikipedia.org")
     }
 
-    private fun bouton(texte: String, action: () -> Unit) = Button(this).apply {
-        text = texte; setOnClickListener { action() }
+    private fun rond(texte: String, fondC: Int, texteC: Int, action: () -> Unit) =
+        TextView(this).apply {
+            text = texte; textSize = 20f; gravity = Gravity.CENTER
+            setTextColor(texteC); background = fond(fondC, 24)
+            layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
+            setOnClickListener { action() }
+        }
+
+    private fun envoyer() {
+        val t = commande.text.toString(); commande.setText(""); executer(t)
     }
 
     override fun onInit(status: Int) {
@@ -122,13 +185,17 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         tts?.speak(texte.take(300), TextToSpeech.QUEUE_FLUSH, null, "vigie")
     }
 
+    private fun majAgent() {
+        boutonAgent.text = if (AgentEtat.boucleActive) "● Étape ${AgentEtat.etape}" else "● Agent"
+        boutonAgent.background = fond(
+            if (AgentEtat.boucleActive) Color.rgb(52, 199, 89) else Color.rgb(0, 122, 255), 16)
+    }
+
     // ------------------------------------------------------------ navigation
     private fun naviguer(saisie: String) {
-        var url = saisie.trim()
-        if (url.isEmpty()) return
+        var url = saisie.trim(); if (url.isEmpty()) return
         if (!url.contains("://")) {
-            url = if (url.contains(".") && !url.contains(" "))
-                "https://$url"
+            url = if (url.contains(".") && !url.contains(" ")) "https://$url"
             else "https://duckduckgo.com/?q=" + java.net.URLEncoder.encode(url, "UTF-8")
         }
         if (!url.startsWith("https://") && !url.startsWith("http://")) {
@@ -169,15 +236,30 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                 elements = data.optJSONArray("elements") ?: JSONArray()
                 val lignes = (0 until elements.length()).map { i ->
                     val e = elements.getJSONObject(i)
-                    "[${i + 1}] ${e.optString("role")} « ${e.optString("nom").take(80)} »" +
-                        if (e.optString("href").isNotEmpty()) " -> ${e.optString("href")}" else ""
+                    "[${i + 1}] ${e.optString("nom").take(90)}"
                 }
-                liste.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, lignes)
-                statut.text = "${data.optString("titre")} — ${elements.length()} éléments numérotés" +
+                liste.adapter = object : ArrayAdapter<String>(this, 0, lignes) {
+                    override fun getView(pos: Int, v: View?, parent: ViewGroup): View {
+                        val t = (v as? TextView) ?: TextView(context)
+                        t.text = lignes[pos]; t.textSize = 15f
+                        t.setTextColor(Color.BLACK)
+                        t.setPadding(dp(14), dp(13), dp(14), dp(13))
+                        t.background = fond(Color.rgb(242, 242, 247), 14)
+                        t.layoutParams = AbsListView.LayoutParams(-1, -2).apply {
+                            // marge via padding de la liste, simple et propre
+                        }
+                        return t
+                    }
+                }
+                if (!AgentEtat.boucleActive) statut.text =
+                    "${data.optString("titre")} — ${elements.length()} éléments numérotés" +
                     if (data.optBoolean("captcha")) " ⚠ CAPTCHA : à toi de le passer." else ""
+                if (data.optBoolean("captcha") && AgentEtat.boucleActive)
+                    arreterBoucle("CAPTCHA : je m'arrête, à toi de le passer.")
                 apres?.invoke()
             } catch (e: Exception) {
                 statut.text = "Extraction impossible sur cette page."
+                apres?.invoke()
             }
         }
     }
@@ -185,36 +267,43 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     private fun basculerVue() {
         if (liste.visibility == View.VISIBLE) {
             liste.visibility = View.GONE; web.visibility = View.VISIBLE
-        } else {
-            extraire { liste.visibility = View.VISIBLE; web.visibility = View.GONE }
-        }
+        } else extraire { liste.visibility = View.VISIBLE; web.visibility = View.GONE }
     }
 
     // --------------------------------------------------------------- actions
-    private fun cliquer(ref: Int, confirme: Boolean = false) {
-        if (ref < 1 || ref > elements.length()) { dire("Numéro $ref absent."); return }
+    private fun cliquer(ref: Int, confirme: Boolean = false, apres: (() -> Unit)? = null) {
+        if (ref < 1 || ref > elements.length()) {
+            dire("Numéro $ref absent."); apres?.invoke(); return }
         val nom = elements.getJSONObject(ref - 1).optString("nom")
         if (!confirme && motsIrreversibles.any { nom.lowercase().contains(it) }) {
+            // Boucle en pause pendant la confirmation : jamais d'irréversible seul.
             AlertDialog.Builder(this)
                 .setTitle("Confirmer ?")
                 .setMessage("« $nom » peut être irréversible. Je clique ?")
-                .setPositiveButton("Oui, clique") { _, _ -> cliquer(ref, true) }
-                .setNegativeButton("Non", null).show()
+                .setPositiveButton("Oui, clique") { _, _ -> cliquer(ref, true, apres) }
+                .setNegativeButton("Non") { _, _ ->
+                    if (AgentEtat.boucleActive) arreterBoucle("D'accord, je n'ai pas cliqué.") }
+                .show()
             return
         }
+        historique.add("clic [$ref] $nom")
         liste.visibility = View.GONE; web.visibility = View.VISIBLE
         web.evaluateJavascript(
             "window.__vigieEls[${ref - 1}] && (window.__vigieEls[${ref - 1}].scrollIntoView({block:'center'}), window.__vigieEls[${ref - 1}].click(), 'ok')") {
-            web.postDelayed({ extraire() }, 1200)
+            web.postDelayed({ extraire { apres?.invoke() } }, 1400)
         }
         statut.text = "Clic [$ref] « $nom »"
     }
 
-    private fun taper(ref: Int, texte: String, entree: Boolean) {
-        if (ref < 1 || ref > elements.length()) { dire("Numéro $ref absent."); return }
+    private fun taper(ref: Int, texte: String, entree: Boolean, apres: (() -> Unit)? = null) {
+        if (ref < 1 || ref > elements.length()) {
+            dire("Numéro $ref absent."); apres?.invoke(); return }
         if (elements.getJSONObject(ref - 1).optString("type") == "password") {
-            dire("Champ mot de passe : je ne le remplis jamais."); return
+            dire("Champ mot de passe : je ne le remplis jamais.")
+            if (AgentEtat.boucleActive) arreterBoucle("Mot de passe demandé : à toi.") else apres?.invoke()
+            return
         }
+        historique.add("tape « $texte » dans [$ref]")
         val jsTexte = JSONObject.quote(texte)
         web.evaluateJavascript("""
             (() => { const el = window.__vigieEls[${ref - 1}]; if (!el) return 'absent';
@@ -223,7 +312,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
               el.dispatchEvent(new Event('change', {bubbles:true}));
               ${if (entree) "if (el.form) el.form.requestSubmit ? el.form.requestSubmit() : el.form.submit();" else ""}
               return 'ok'; })()
-        """.trimIndent()) { web.postDelayed({ extraire() }, 1200) }
+        """.trimIndent()) { web.postDelayed({ extraire { apres?.invoke() } }, 1400) }
         statut.text = "Texte tapé dans [$ref]"
     }
 
@@ -245,12 +334,11 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == 42 && resultCode == RESULT_OK) {
             val dit = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
-            if (!dit.isNullOrBlank()) { commande.setText(dit); executer(dit) }
+            if (!dit.isNullOrBlank()) executer(dit)
         }
     }
 
-    /** Routage 3 routes d'Eri. Repli règles étiqueté ; ÉCLUSE-3 se branchera
-     *  via MoodSync quand son checkpoint existera (jamais de clé dans l'APK). */
+    /** Routage 3 routes d'Eri : calcul / réponse / web. */
     private fun router(texte: String): String {
         val bas = texte.lowercase()
         if (Regex("""\d\s*[-+*/x×]\s*\d""").containsMatchIn(bas) ||
@@ -264,6 +352,9 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
     private fun executer(texteBrut: String) {
         val texte = texteBrut.trim(); if (texte.isEmpty()) return
         val bas = texte.lowercase()
+        if (bas in listOf("arrête", "arrete", "stop", "arrête tout", "stop tout")) {
+            arreterBoucle("Arrêté."); return
+        }
         when (router(texte)) {
             "calcul_terminal" -> {
                 val expr = bas.replace("x", "*").replace("×", "*")
@@ -276,86 +367,121 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                 val mClicNum = Regex("""clique(?:r)? sur (?:le |la )?(\d+)""").find(bas)
                 val mTape = Regex("""(?:tape|écris|ecris)\s+(.+?)\s+dans (?:le |la )?(\d+)""").find(bas)
                 when {
-                    mOuvre != null -> naviguer(mOuvre.groupValues[1].trim('.', ','))
+                    mOuvre != null && bas.split(" ").size <= 4 ->
+                        naviguer(mOuvre.groupValues[1].trim('.', ','))
                     mClicNum != null -> cliquer(mClicNum.groupValues[1].toInt())
                     mTape != null -> taper(mTape.groupValues[2].toInt(), mTape.groupValues[1],
                         bas.contains("valide") || bas.contains("entrée"))
                     bas.contains("descends") -> web.evaluateJavascript("window.scrollBy(0,700)") { extraire() }
                     bas.contains("lis la page") -> extraire {
-                        dire("${web.title}. ${elements.length()} éléments. Touche Vue pour la liste numérotée.") }
-                    bas.startsWith("clique") -> {
+                        dire("${web.title}. ${elements.length()} éléments. Touche ☰ pour la liste.") }
+                    bas.startsWith("clique") && bas.split(" ").size <= 6 -> {
                         val nom = bas.removePrefix("clique sur").removePrefix("clique").trim()
                         val idx = (0 until elements.length()).firstOrNull {
                             elements.getJSONObject(it).optString("nom").lowercase().contains(nom) }
-                        if (idx != null) cliquer(idx + 1) else dire("« $nom » introuvable dans la vue.")
+                        if (idx != null) cliquer(idx + 1) else lancerBoucle(texte)
                     }
-                    else -> demanderMoodSync(texte)
+                    else -> lancerBoucle(texte)
                 }
             }
-            else -> demanderMoodSync(texte)
+            else -> lancerBoucle(texte)
         }
     }
 
-    /** Appel IA via MoodSync : cookie de session seulement, clés côté serveur. */
-    private fun demanderMoodSync(texte: String) {
-        val base = prefs.getString("moodsync", "")!!.trimEnd('/')
-        if (base.isEmpty()) {
-            dire("Route réponse/web libre : configure l'adresse MoodSync (⚙) pour l'IA. " +
-                 "En local je sais ouvrir, cliquer, taper, calculer.")
-            return
+    // ---------------------------------------------------------- boucle agent
+    private fun lancerBoucle(objectif: String) {
+        AgentEtat.objectif = objectif; AgentEtat.etape = 0
+        AgentEtat.boucleActive = true; historique.clear(); majAgent()
+        statut.text = "Je m'en occupe : $objectif"
+        etapeSuivante()
+    }
+
+    private fun arreterBoucle(message: String) {
+        AgentEtat.boucleActive = false; majAgent(); dire(message)
+    }
+
+    private fun etapeSuivante() {
+        if (!AgentEtat.boucleActive) return
+        if (AgentEtat.etape >= 20) {
+            arreterBoucle("20 étapes faites, je m'arrête là. Dis-moi la suite."); return
         }
-        statut.text = "Je demande à MoodSync…"
+        AgentEtat.etape++; majAgent()
+        extraire { if (AgentEtat.boucleActive) demanderMoodSync() }
+    }
+
+    /** Décision IA via MoodSync, zéro config : adresse par défaut, cookie de
+     *  session seulement, clés côté serveur. 401 = Eri se connecte une fois
+     *  à MoodSync dans VIGIE, ensuite ça marche tout seul. */
+    private fun demanderMoodSync() {
+        val base = "https://moodsync.alwaysdata.net"
+        statut.text = "Étape ${AgentEtat.etape} : je réfléchis…"
         thread {
             try {
-                val vue = (0 until minOf(elements.length(), 60)).joinToString("\n") { i ->
+                val vue = (0 until minOf(elements.length(), 80)).joinToString("\n") { i ->
                     val e = elements.getJSONObject(i)
                     "[${i + 1}] ${e.optString("role")} ${e.optString("nom")}"
                 }
                 val corps = JSONObject().put("action", "decider")
-                    .put("commande", texte).put("url", web.url ?: "").put("vue", vue)
+                    .put("commande", AgentEtat.objectif)
+                    .put("etape", AgentEtat.etape)
+                    .put("historique", JSONArray(historique.takeLast(10)))
+                    .put("url", web.url ?: "").put("vue", vue)
                 val conn = URL("$base/vigie_api.php").openConnection() as HttpURLConnection
                 conn.requestMethod = "POST"; conn.doOutput = true
+                conn.connectTimeout = 15000; conn.readTimeout = 40000
                 conn.setRequestProperty("Content-Type", "application/json")
                 CookieManager.getInstance().getCookie(base)?.let {
                     conn.setRequestProperty("Cookie", it) }
                 OutputStreamWriter(conn.outputStream).use { it.write(corps.toString()) }
-                val reponse = conn.inputStream.bufferedReader().readText()
-                val json = JSONObject(reponse)
+                val code = conn.responseCode
+                val flux = if (code in 200..299) conn.inputStream else conn.errorStream
+                val reponse = flux?.bufferedReader()?.readText() ?: ""
                 runOnUiThread {
-                    when (json.optString("action")) {
-                        "cliquer" -> cliquer(json.optInt("ref"))
-                        "naviguer" -> naviguer(json.optString("url"))
-                        "taper" -> taper(json.optInt("ref"), json.optString("texte"),
-                            json.optBoolean("entree"))
-                        else -> dire(json.optString("reponse", "Pas de réponse."))
+                    if (!AgentEtat.boucleActive) return@runOnUiThread
+                    when (code) {
+                        401 -> {
+                            arreterBoucle("Connecte-toi une fois à MoodSync ici, " +
+                                "ensuite je travaille tout seul.")
+                            naviguer(base)
+                        }
+                        503 -> arreterBoucle("Clé IA pas encore mise côté serveur MoodSync.")
+                        200 -> {
+                            val json = JSONObject(reponse)
+                            when (json.optString("action")) {
+                                "cliquer" -> cliquer(json.optInt("ref")) { etapeSuivante() }
+                                "naviguer" -> {
+                                    historique.add("ouvre ${json.optString("url")}")
+                                    naviguer(json.optString("url"))
+                                    web.postDelayed({ etapeSuivante() }, 2200)
+                                }
+                                "taper" -> taper(json.optInt("ref"), json.optString("texte"),
+                                    json.optBoolean("entree")) { etapeSuivante() }
+                                "termine", "reponse" ->
+                                    arreterBoucle(json.optString("reponse", "Terminé."))
+                                else -> arreterBoucle(json.optString("reponse", "Pas de réponse."))
+                            }
+                        }
+                        else -> arreterBoucle("Serveur MoodSync : erreur $code.")
                     }
                 }
             } catch (e: Exception) {
-                runOnUiThread { dire("MoodSync injoignable ou session expirée : reconnecte-toi via ⚙.") }
+                runOnUiThread {
+                    if (AgentEtat.boucleActive)
+                        arreterBoucle("MoodSync injoignable. Vérifie ta connexion, puis redis-moi.")
+                }
             }
         }
     }
 
-    private fun reglages() {
-        val champ = EditText(this).apply {
-            hint = "https://moodsync.alwaysdata.net"
-            setText(prefs.getString("moodsync", ""))
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Serveur MoodSync (clés API là-bas, jamais ici)")
-            .setView(champ)
-            .setPositiveButton("Enregistrer") { _, _ ->
-                prefs.edit().putString("moodsync", champ.text.toString().trim()).apply()
-                dire("Adresse MoodSync enregistrée. Ouvre-la pour te connecter, la session servira d'accès.")
-            }
-            .setNeutralButton("Ouvrir MoodSync") { _, _ ->
-                val base = champ.text.toString().trim()
-                if (base.isNotEmpty()) naviguer(base)
-            }
-            .setNegativeButton("Annuler", null).show()
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (liste.visibility == View.VISIBLE) basculerVue()
+        else if (web.canGoBack()) web.goBack()
+        else super.onBackPressed()
     }
 
     override fun onDestroy() { tts?.shutdown(); web.destroy(); super.onDestroy() }
+    // Le service agent continue après la fermeture de l'écran : voulu.
 }
 
 /** Calcul exact, parseur récursif, aucun eval. */
@@ -363,8 +489,6 @@ object Calcul {
     fun evaluer(expr: String): Double {
         var pos = 0
         fun sauter() { while (pos < expr.length && expr[pos] == ' ') pos++ }
-        // Lambdas lateinit : facteur/produit/somme se rappellent mutuellement,
-        // une fonction locale Kotlin ne peut pas référencer une déclaration ultérieure.
         lateinit var facteur: () -> Double
         lateinit var produit: () -> Double
         lateinit var somme: () -> Double

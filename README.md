@@ -3,6 +3,22 @@
 Nouveau nom proposé (pas « semantic », pas « routing browser ») : **VIGIE**.
 Elle regarde la page, numérote ce qui est cliquable, et agit par la voix.
 
+## Zéro configuration (v0.2.0)
+Eri n'a rien à régler : adresse MoodSync par défaut intégrée, agent démarré
+tout seul au lancement, interface responsive pilules/boutons ronds.
+Seule chose : se connecter une fois à MoodSync dans VIGIE (session), et la
+clé IA mise par Eri lui-même côté serveur (voir plus bas). Jamais de clé
+dans le chat ni dans l'APK ; toute clé exposée doit être supprimée/régénérée.
+
+## Agent qui tourne tout le temps
+Service de premier plan permanent (notification « Agent actif », redémarrage
+automatique) + boucle autonome : objectif (« termine mon travail ») -> vue
+numérotée -> décision MoodSync -> clic/frappe/navigation -> nouvelle vue,
+20 étapes max, « arrête » stoppe, confirmation avant tout irréversible,
+mot de passe jamais rempli, CAPTCHA = arrêt humain. Limite honnête : les
+actions WebView exigent l'app visible ; en arrière-plan le service garde
+l'agent vivant et l'objectif, la boucle reprend au retour.
+
 ## Ce que c'est
 - **APK Android** (pas une version web), buildé par **GitHub Actions** :
   onglet Actions → artefact `vigie-apk` → `vigie-debug.apk` installable.
@@ -19,6 +35,8 @@ Elle regarde la page, numérote ce qui est cliquable, et agit par la voix.
   MoodSync de l'utilisateur ; la clé vit dans `~/private/.env` côté serveur.
   Modèle serveur : `serveur-moodsync/vigie_api.php.exemple` — **non déployé**,
   déploiement seulement après feu vert explicite d'Eri pour ce fichier précis.
+  **Où Eri met la clé, en une phrase : dans `~/private/.env` sur MoodSync,
+  ligne `GEMINI_API_KEY=...`, mise par lui-même, jamais envoyée à Muse.**
 
 ## Sécurité
 - Confirmation avant action irréversible (payer, supprimer, publier, envoyer…).

@@ -7,7 +7,8 @@
 // Déploiement (après feu vert explicite d'Eri pour CE fichier précis) :
 //   1. copier en ~/www/vigie_api.php via SSH clé seulement
 //   2. adapter la ligne session ci-dessous à la vraie clé de session MoodSync
-//   3. vérifier ~/private/.env contient GEMINI_API_KEY (ou autre fournisseur)
+//   3. Eri met LUI-MÊME la clé dans ~/private/.env : ligne GEMINI_API_KEY=... 
+//      (jamais dans le chat, jamais dans l'APK, jamais page web de dépôt)
 //   4. tester connecté / non connecté, puis seulement annoncer à Eri
 
 declare(strict_types=1);
@@ -48,6 +49,10 @@ if ($action !== 'decider') {
     exit;
 }
 $commande = mb_substr(trim((string)($in['commande'] ?? '')), 0, 500);
+$etape = max(1, min(20, (int)($in['etape'] ?? 1)));
+$historique = array_slice(array_map(
+    fn($h) => mb_substr((string)$h, 0, 200),
+    is_array($in['historique'] ?? null) ? $in['historique'] : []), -10);
 $vue = mb_substr((string)($in['vue'] ?? ''), 0, 6000);
 $url = mb_substr((string)($in['url'] ?? ''), 0, 500);
 if ($commande === '') {
@@ -72,7 +77,8 @@ if ($cle === '') {
 }
 
 // --- appel fournisseur (Gemini, comme Nex AI : Gemini d'abord) ---
-$prompt = "Tu es VIGIE, navigateur d'Eri. Commande: $commande\nURL: $url\n"
+$prompt = "Tu es VIGIE, agent navigateur autonome d'Eri, boucle etape $etape/20. "
+        . "Objectif: $commande\nDeja fait: " . implode(' ; ', $historique) . "\nURL: $url\n"
         . "Vue numérotée de la page:\n$vue\n"
         . "Réponds UNIQUEMENT en JSON: {\"action\":\"cliquer\",\"ref\":N} ou "
         . "{\"action\":\"naviguer\",\"url\":\"https://...\"} ou "
@@ -102,7 +108,7 @@ $texte = $rep['candidates'][0]['content']['parts'][0]['text'] ?? '';
 $texte = trim(str_replace(['```json', '```'], '', $texte));
 $decision = json_decode($texte, true);
 if (!is_array($decision) || !in_array($decision['action'] ?? '',
-        ['cliquer', 'naviguer', 'taper', 'reponse'], true)) {
+        ['cliquer', 'naviguer', 'taper', 'reponse', 'termine'], true)) {
     $decision = ['action' => 'reponse', 'reponse' => mb_substr($texte, 0, 1000)];
 }
 echo json_encode($decision, JSON_UNESCAPED_UNICODE);
