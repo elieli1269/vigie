@@ -1,0 +1,108 @@
+<?php
+// VIGIE — point d'accès MoodSync. MODÈLE, NON DÉPLOYÉ.
+// Rôle unique de MoodSync ici : coffre sécurisé des clés API.
+// Les clés vivent dans ~/private/.env (HORS racine web), jamais dans l'APK,
+// jamais renvoyées au client. Accès : session MoodSync authentifiée seulement.
+//
+// Déploiement (après feu vert explicite d'Eri pour CE fichier précis) :
+//   1. copier en ~/www/vigie_api.php via SSH clé seulement
+//   2. adapter la ligne session ci-dessous à la vraie clé de session MoodSync
+//   3. vérifier ~/private/.env contient GEMINI_API_KEY (ou autre fournisseur)
+//   4. tester connecté / non connecté, puis seulement annoncer à Eri
+
+declare(strict_types=1);
+session_start();
+header('Content-Type: application/json; charset=utf-8');
+header('X-Content-Type-Options: nosniff');
+
+// --- authentification : ADAPTER à la session réelle de MoodSync ---
+$userId = $_SESSION['user_id'] ?? null;
+if (!$userId) {
+    http_response_code(401);
+    echo json_encode(['erreur' => 'session MoodSync requise']);
+    exit;
+}
+
+// --- limite de débit simple par utilisateur (fichier temporaire) ---
+$bucket = sys_get_temp_dir() . '/vigie_' . preg_replace('/\W/', '', (string)$userId) . '.json';
+$now = time();
+$hits = [];
+if (is_file($bucket)) {
+    $hits = array_filter(json_decode((string)file_get_contents($bucket), true) ?: [],
+                         fn($t) => $t > $now - 60);
+}
+if (count($hits) >= 30) {
+    http_response_code(429);
+    echo json_encode(['erreur' => 'trop de requêtes, réessaie dans une minute']);
+    exit;
+}
+$hits[] = $now;
+file_put_contents($bucket, json_encode(array_values($hits)), LOCK_EX);
+
+// --- entrée validée, actions en liste blanche ---
+$in = json_decode((string)file_get_contents('php://input'), true) ?: [];
+$action = $in['action'] ?? '';
+if ($action !== 'decider') {
+    http_response_code(400);
+    echo json_encode(['erreur' => 'action inconnue']);
+    exit;
+}
+$commande = mb_substr(trim((string)($in['commande'] ?? '')), 0, 500);
+$vue = mb_substr((string)($in['vue'] ?? ''), 0, 6000);
+$url = mb_substr((string)($in['url'] ?? ''), 0, 500);
+if ($commande === '') {
+    http_response_code(400);
+    echo json_encode(['erreur' => 'commande vide']);
+    exit;
+}
+
+// --- clé API : lue hors racine web, jamais exposée ---
+$env = [];
+foreach (file(dirname(__DIR__) . '/private/.env', FILE_IGNORE_NEW_LINES) ?: [] as $ligne) {
+    if (str_contains($ligne, '=') && !str_starts_with(trim($ligne), '#')) {
+        [$k, $v] = explode('=', $ligne, 2);
+        $env[trim($k)] = trim($v, " \t\"'");
+    }
+}
+$cle = $env['GEMINI_API_KEY'] ?? '';
+if ($cle === '') {
+    http_response_code(503);
+    echo json_encode(['erreur' => 'clé API non configurée côté serveur']);
+    exit;
+}
+
+// --- appel fournisseur (Gemini, comme Nex AI : Gemini d'abord) ---
+$prompt = "Tu es VIGIE, navigateur d'Eri. Commande: $commande\nURL: $url\n"
+        . "Vue numérotée de la page:\n$vue\n"
+        . "Réponds UNIQUEMENT en JSON: {\"action\":\"cliquer\",\"ref\":N} ou "
+        . "{\"action\":\"naviguer\",\"url\":\"https://...\"} ou "
+        . "{\"action\":\"taper\",\"ref\":N,\"texte\":\"...\",\"entree\":true} ou "
+        . "{\"action\":\"reponse\",\"reponse\":\"...\"}. "
+        . "Jamais d'action irréversible sans que la commande le demande explicitement.";
+$payload = json_encode(['contents' => [['parts' => [['text' => $prompt]]]]]);
+$ch = curl_init('https://generativelanguage.googleapis.com/v1beta/models/'
+              . 'gemini-2.0-flash:generateContent');
+curl_setopt_array($ch, [
+    CURLOPT_POST => true,
+    CURLOPT_POSTFIELDS => $payload,
+    CURLOPT_RETURNTRANSFER => true,
+    CURLOPT_TIMEOUT => 30,
+    CURLOPT_HTTPHEADER => ['Content-Type: application/json', 'x-goog-api-key: ' . $cle],
+]);
+$brut = curl_exec($ch);
+$code = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+curl_close($ch);
+if ($brut === false || $code !== 200) {
+    http_response_code(502);
+    echo json_encode(['erreur' => 'fournisseur IA injoignable']);
+    exit;
+}
+$rep = json_decode((string)$brut, true);
+$texte = $rep['candidates'][0]['content']['parts'][0]['text'] ?? '';
+$texte = trim(str_replace(['```json', '```'], '', $texte));
+$decision = json_decode($texte, true);
+if (!is_array($decision) || !in_array($decision['action'] ?? '',
+        ['cliquer', 'naviguer', 'taper', 'reponse'], true)) {
+    $decision = ['action' => 'reponse', 'reponse' => mb_substr($texte, 0, 1000)];
+}
+echo json_encode($decision, JSON_UNESCAPED_UNICODE);
