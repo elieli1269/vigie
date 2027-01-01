@@ -1,0 +1,46 @@
+name: Build EXE VIGIE
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Tests logique (Python, sans réseau)
+        run: python -m unittest discover -s tests -v
+      - name: Installer PySide6 et PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r windows/requirements.txt
+      - name: Build VIGIE.exe (un seul fichier)
+        run: >
+          python -m PyInstaller --noconfirm --clean --windowed --onefile
+          --name VIGIE --paths . --paths windows
+          windows/vigie_windows.py
+      - name: Vérifier l'exe produit
+        shell: pwsh
+        run: |
+          if (-not (Test-Path dist/VIGIE.exe)) { throw "VIGIE.exe absent" }
+          $taille = (Get-Item dist/VIGIE.exe).Length
+          Write-Host "VIGIE.exe : $taille octets"
+          if ($taille -lt 10000000) { throw "VIGIE.exe anormalement petit" }
+          $p = Start-Process -FilePath dist/VIGIE.exe -ArgumentList "--self-test" -Wait -PassThru
+          Write-Host "Auto-test, code de sortie : $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "Auto-test VIGIE.exe en échec" }
+          $gui = Start-Process -FilePath dist/VIGIE.exe -PassThru
+          Start-Sleep -Seconds 15
+          if ($gui.HasExited) { throw "VIGIE.exe s'est fermé tout seul (code $($gui.ExitCode))" }
+          Write-Host "Fenêtre VIGIE ouverte et vivante après 15 s"
+          Stop-Process -Id $gui.Id -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vigie-exe
+          path: dist/VIGIE.exe
+          if-no-files-found: error
