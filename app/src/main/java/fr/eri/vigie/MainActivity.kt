@@ -363,37 +363,50 @@ object Calcul {
     fun evaluer(expr: String): Double {
         var pos = 0
         fun sauter() { while (pos < expr.length && expr[pos] == ' ') pos++ }
-        fun facteur(): Double {
+        // Lambdas lateinit : facteur/produit/somme se rappellent mutuellement,
+        // une fonction locale Kotlin ne peut pas référencer une déclaration ultérieure.
+        lateinit var facteur: () -> Double
+        lateinit var produit: () -> Double
+        lateinit var somme: () -> Double
+        facteur = {
             sauter()
-            if (pos < expr.length && expr[pos] == '(') {
-                pos++; val v = somme(); sauter()
-                require(pos < expr.length && expr[pos] == ')'); pos++; return v
+            when {
+                pos < expr.length && expr[pos] == '(' -> {
+                    pos++; val v = somme(); sauter()
+                    require(pos < expr.length && expr[pos] == ')'); pos++; v
+                }
+                pos < expr.length && expr[pos] == '-' -> { pos++; -facteur() }
+                else -> {
+                    val debut = pos
+                    while (pos < expr.length && (expr[pos].isDigit() || expr[pos] == '.')) pos++
+                    require(pos > debut); expr.substring(debut, pos).toDouble()
+                }
             }
-            if (pos < expr.length && expr[pos] == '-') { pos++; return -facteur() }
-            val debut = pos
-            while (pos < expr.length && (expr[pos].isDigit() || expr[pos] == '.')) pos++
-            require(pos > debut); return expr.substring(debut, pos).toDouble()
         }
-        fun produit(): Double {
+        produit = {
             var v = facteur()
-            while (true) { sauter()
-                if (pos >= expr.length) return v
-                when (expr[pos]) {
+            var fini = false
+            while (!fini) { sauter()
+                if (pos >= expr.length) fini = true
+                else when (expr[pos]) {
                     '*' -> { pos++; v *= facteur() }
                     '/' -> { pos++; v /= facteur() }
                     '%' -> { pos++; v %= facteur() }
-                    else -> return v
+                    else -> fini = true
                 } }
+            v
         }
-        fun somme(): Double {
+        somme = {
             var v = produit()
-            while (true) { sauter()
-                if (pos >= expr.length) return v
-                when (expr[pos]) {
+            var fini = false
+            while (!fini) { sauter()
+                if (pos >= expr.length) fini = true
+                else when (expr[pos]) {
                     '+' -> { pos++; v += produit() }
                     '-' -> { pos++; v -= produit() }
-                    else -> return v
+                    else -> fini = true
                 } }
+            v
         }
         val r = somme(); sauter(); require(pos == expr.length); return r
     }
