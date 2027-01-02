@@ -63,3 +63,6 @@ Tests : `python3 -m unittest discover -s tests -v`
 - L'IA de décision libre exige le serveur MoodSync déployé + session connectée ;
   sans lui, commandes locales seulement (ouvrir/cliquer/taper/calculer).
 - ÉCLUSE-3 pas devant TF-IDF (86,11 vs 86,33 %) : routage règles en attendant mieux.
+
+## Tokens extrêmement petits (2027-01-02)
+`windows/vigie_tokens.py` : vue courte numérotée (25 éléments max, noms tronqués), diff seulement (+/-), cache d'empreintes, règles locales d'abord (mail/connexion/compte sans modèle), modèle seulement en JSON court `{"a":"c","r":3}`, budget tokens mesuré par étape. Mesuré sur page exemple 82 éléments + texte : **2 537 → 331 tokens estimés/étape**, diff inchangé = 1. Garde-fous : création de compte = go explicite, confirmation avant irréversible/envoi/paiement, mot de passe jamais rempli, CAPTCHA = stop humain, clés serveur seulement.
